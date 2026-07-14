@@ -47,6 +47,10 @@ def load_events() -> pd.DataFrame:
         + ev["film_type"].fillna("") + " " + ev["film_description"].fillna("")
     )
     ev["text"] = text.map(_clean_html)
+    ev["kz_film"] = ev["text"].str.contains("страна производства: казахстан", regex=False).astype(float)
+    year_name = ev["film_name"].astype(str).str.extract(r"\((\d{4})\)")[0]
+    year_text = ev["text"].str.extract(r"год выпуска:\s*(\d{4})")[0]
+    ev["film_year"] = pd.to_numeric(year_name.fillna(year_text), errors="coerce")
     return ev
 
 
@@ -94,6 +98,16 @@ def candidate_pool(hist: pd.DataFrame, cutoff: str) -> list[str]:
     cut = pd.Timestamp(cutoff)
     recent = hist[hist.reservation_time >= cut - pd.Timedelta(days=CANDIDATE_WINDOW_DAYS)]
     return recent["item_id"].unique().tolist()
+
+
+def month_catalog(df: pd.DataFrame, cutoff: str) -> set[str]:
+    """ORACLE: items on sale during the cutoff month (any status). Stands in for the
+    next-month session schedule the platform would know in production; used only in
+    the explicitly labelled 'value of schedule data' experiment."""
+    cut = pd.Timestamp(cutoff)
+    end = cut + pd.offsets.MonthBegin(1)
+    m = df[(df.reservation_time >= cut) & (df.reservation_time < end)]
+    return set(m["item_id"])
 
 
 # ---------------------------------------------------------------- metrics

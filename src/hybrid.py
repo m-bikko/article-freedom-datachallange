@@ -19,7 +19,7 @@ import scipy.sparse as sp
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import normalize
 
-from . import common
+from . import calendar_kz, common
 
 def _safe_mode(s: pd.Series):
     m = s.dropna().mode()
@@ -35,12 +35,19 @@ class FoldContext:
     """Precomputes every signal needed to score (user, item) pairs at one cutoff."""
 
     def __init__(self, hist: pd.DataFrame, cutoff: str, events: pd.DataFrame, users_table: pd.DataFrame,
-                 weather_ctx: dict | None = None):
+                 weather_ctx: dict | None = None, use_calendar: bool = False,
+                 catalog_new: list[str] | None = None):
         self.cut = pd.Timestamp(cutoff)
         self.hist = hist
         self.events = events
         self.users_table = users_table
+        # oracle next-month catalog items with zero history ("schedule" experiment)
+        self.catalog_new = [i for i in (catalog_new or []) if i in events.index]
         self._init_weather(hist, weather_ctx)
+        self.use_calendar = use_calendar
+        if use_calendar:
+            self.cal_month = calendar_kz.month_features(self.cut)
+            self.item_hol_share = calendar_kz.item_holiday_share(hist)
         self.pool = common.candidate_pool(hist, cutoff)
         self.pool_set = set(self.pool)
 
@@ -80,8 +87,9 @@ class FoldContext:
         self.sim = (item_norm @ item_norm.T).toarray()
         np.fill_diagonal(self.sim, 0.0)
 
-        # --- content: TF-IDF over pool + history items
-        known = [i for i in set(hist.item_id) | self.pool_set if i in events.index]
+        # --- content: TF-IDF over pool + history items (+ oracle catalog items)
+        known = [i for i in set(hist.item_id) | self.pool_set | set(self.catalog_new)
+                 if i in events.index]
         vec = TfidfVectorizer(max_features=60000, ngram_range=(1, 2), min_df=2, sublinear_tf=True)
         self.X = normalize(vec.fit_transform(events.loc[known, "text"]))
         self.t_pos = {i: j for j, i in enumerate(known)}
@@ -129,6 +137,21 @@ class FoldContext:
         prev_month = (self.cut - pd.offsets.MonthBegin(1)).month
         self.clim_now = {c: clim.loc[(c, month)] for c in clim.index.get_level_values(0).unique()}
         self.clim_prev = {c: clim.loc[(c, prev_month)] for c in clim.index.get_level_values(0).unique()}
+
+    def _calendar_feats(self, it) -> dict:
+        if not self.use_calendar:
+            return {}
+        return {**self.cal_month, "item_hol_share": float(self.item_hol_share.get(it, np.nan))}
+
+    def _schedule_feats(self, it) -> dict:
+        if not self.catalog_new:
+            return {}
+        year = self.events["film_year"].get(it, np.nan)
+        return {
+            "is_new": 0.0 if it in self.item_first.index else 1.0,
+            "kz_film": float(self.events["kz_film"].get(it, 0.0)),
+            "year_delta": float(self.cut.year - year) if pd.notna(year) else np.nan,
+        }
 
     def _weather_feats(self, user: str, city, it) -> dict:
         if self.wx is None:
@@ -183,6 +206,8 @@ class FoldContext:
             cands = [c for c in dict.fromkeys(cands) if c not in seen]
         else:
             cands = list(dict.fromkeys(cands))
+        if self.catalog_new:
+            cands += [c for c in self.catalog_new if c not in set(cands)]
         return cands
 
     def features(self, user: str, items: list[str]) -> pd.DataFrame:
@@ -250,6 +275,8 @@ class FoldContext:
                 "u_age": float(age) if pd.notna(age) else np.nan,
                 "u_gender": {"MALE": 0, "FEMALE": 1}.get(gender, -1),
                 **self._weather_feats(user, city, it),
+                **self._calendar_feats(it),
+                **self._schedule_feats(it),
             })
         return pd.DataFrame(rows, index=items)
 
@@ -267,18 +294,25 @@ FEATS = ["pop_decay", "pop_decay_city", "pop_rank", "pop3", "pop7", "pop30",
          "u_n_inter", "u_days_last", "u_age", "u_gender"]
 WEATHER_FEATS = ["clim_temp", "clim_snow_share", "clim_bad_share", "clim_temp_delta",
                  "item_wx_temp", "item_wx_bad", "temp_gap", "u_wx_temp"]
+CAL_FEATS = ["cal_holiday_days", "cal_has_major", "cal_delta", "item_hol_share"]
+SCHED_FEATS = ["is_new", "kz_film", "year_delta"]
 CATEGORICAL = ["cat_code", "u_gender"]
 
 
 def _fold_dataset(df, cutoff, events, users_table, max_cand=80, n_rand_neg=40, seed=42,
-                  weather_ctx=None):
+                  weather_ctx=None, use_calendar=False, use_schedule=False):
     hist, gt = common.temporal_split(df, cutoff)
-    ctx = FoldContext(hist, cutoff, events, users_table, weather_ctx=weather_ctx)
+    catalog_new = None
+    if use_schedule:
+        catalog_new = sorted(common.month_catalog(df, cutoff) - set(hist.item_id))
+    ctx = FoldContext(hist, cutoff, events, users_table, weather_ctx=weather_ctx,
+                      use_calendar=use_calendar, catalog_new=catalog_new)
     rng = np.random.default_rng(seed)
     pool_arr = np.array(ctx.pool)
     X_parts, y_parts, groups = [], [], []
+    cand_cap = max_cand + len(ctx.catalog_new)
     for u, actual in gt.items():
-        cands = ctx.candidates_for(u)[:max_cand]
+        cands = ctx.candidates_for(u)[:cand_cap]
         # positives from the pool must be present as training signal; random pool
         # negatives are added so tail items appear with both labels — otherwise the
         # ranker learns the inverted "unpopular => relevant" rule (sampling bias)
@@ -298,11 +332,14 @@ def _fold_dataset(df, cutoff, events, users_table, max_cand=80, n_rand_neg=40, s
 
 
 def hybrid_lgbm(df, eval_cutoff, events, users_table, train_cutoffs, users, k=10,
-                weather_ctx=None):
-    feats = FEATS + (WEATHER_FEATS if weather_ctx is not None else [])
+                weather_ctx=None, use_calendar=False, use_schedule=False):
+    feats = (FEATS + (WEATHER_FEATS if weather_ctx is not None else [])
+             + (CAL_FEATS if use_calendar else [])
+             + (SCHED_FEATS if use_schedule else []))
     X_tr, y_tr, g_tr = [], [], []
     for c in train_cutoffs:
-        X, y, g = _fold_dataset(df, c, events, users_table, weather_ctx=weather_ctx)
+        X, y, g = _fold_dataset(df, c, events, users_table, weather_ctx=weather_ctx,
+                                use_calendar=use_calendar, use_schedule=use_schedule)
         X_tr.append(X)
         y_tr.append(y)
         g_tr += g
@@ -318,11 +355,16 @@ def hybrid_lgbm(df, eval_cutoff, events, users_table, train_cutoffs, users, k=10
     ranker.fit(X_tr, y_tr, group=g_tr, categorical_feature=CATEGORICAL)
 
     hist, _ = common.temporal_split(df, eval_cutoff)
-    ctx = FoldContext(hist, eval_cutoff, events, users_table, weather_ctx=weather_ctx)
+    catalog_new = None
+    if use_schedule:
+        catalog_new = sorted(common.month_catalog(df, eval_cutoff) - set(hist.item_id))
+    ctx = FoldContext(hist, eval_cutoff, events, users_table, weather_ctx=weather_ctx,
+                      use_calendar=use_calendar, catalog_new=catalog_new)
     recs, recs_rrf = {}, {}
     rrf_k = 20.0
+    cand_cap = 120 + len(ctx.catalog_new)
     for u in users:
-        cands = ctx.candidates_for(u)[:120]
+        cands = ctx.candidates_for(u)[:cand_cap]
         if not cands:
             recs[u] = recs_rrf[u] = ctx.glob_rank[:k]
             continue

@@ -1,0 +1,23 @@
+kind,model,baseline,value,ci_lo,ci_hi,p_value
+map,00 Oracle pool ceiling,,0.4653,0.4531,0.4775,
+map,01 GlobalPop,,0.042,0.0386,0.0454,
+map,02 CityPop,,0.0492,0.0456,0.0529,
+map,03 ItemKNN,,0.0479,0.0442,0.0515,
+map,04 ALS,,0.0465,0.0428,0.0501,
+map,05 ContentTFIDF,,0.0496,0.0458,0.0534,
+map,06 Hybrid LGBM,,0.0424,0.0386,0.0463,
+map,07 Hybrid RRF,,0.0544,0.0501,0.0588,
+map,08 Hybrid+Weather,,0.0428,0.0392,0.0466,
+map,09 Hybrid+Weather RRF,,0.0572,0.0528,0.0616,
+map,10 Hybrid+Context,,0.0405,0.037,0.0442,
+map,11 Hybrid+Context RRF,,0.0558,0.0516,0.0601,
+map,12 Hybrid+Context+Schedule,,0.0489,0.0452,0.0526,
+map,13 Hybrid+Context+Schedule RRF,,0.0578,0.0535,0.062,
+diff,06 Hybrid LGBM,02 CityPop,-0.0069,-0.0112,-0.0025,0.0016
+diff,07 Hybrid RRF,02 CityPop,0.0052,0.0019,0.0085,0.0012
+diff,08 Hybrid+Weather,06 Hybrid LGBM,0.0004,-0.0023,0.0031,0.7524
+diff,09 Hybrid+Weather RRF,07 Hybrid RRF,0.0028,-0.0,0.0056,0.0528
+diff,10 Hybrid+Context,08 Hybrid+Weather,-0.0022,-0.0047,0.0003,0.0876
+diff,12 Hybrid+Context+Schedule,10 Hybrid+Context,0.0084,0.0041,0.0125,0.0
+diff,12 Hybrid+Context+Schedule,02 CityPop,-0.0003,-0.0052,0.0044,0.896
+diff,13 Hybrid+Context+Schedule RRF,02 CityPop,0.0086,0.005,0.0122,0.0
